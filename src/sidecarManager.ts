@@ -1,7 +1,13 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import type { SidecarFile, CommentThread, CommentEntry } from './models/types';
+import type {
+  AnchorStatus,
+  SidecarFile,
+  CommentThread,
+  CommentEntry,
+  ThreadStatus,
+} from './models/types';
 import { v4 as uuidv4 } from 'uuid';
 
 /** Origin tag so listeners can ignore their own writes. */
@@ -54,7 +60,7 @@ export class SidecarManager {
     try {
       const content = await fs.promises.readFile(sidecarPath, 'utf-8');
       const data = JSON.parse(content) as SidecarFile;
-      return this.validateSidecar(data) ? data : null;
+      return this.validateSidecar(data) ? this.normalizeSidecar(data) : null;
     } catch (error) {
       console.error(`Failed to read sidecar file: ${sidecarPath}`, error);
       return null;
@@ -123,6 +129,7 @@ export class SidecarManager {
   addThread(sidecar: SidecarFile, thread: Omit<CommentThread, 'id'>): CommentThread {
     const newThread: CommentThread = {
       ...thread,
+      anchorStatus: thread.anchorStatus ?? 'current',
       id: uuidv4(),
     };
     sidecar.comments.push(newThread);
@@ -135,6 +142,9 @@ export class SidecarManager {
   addReply(sidecar: SidecarFile, threadId: string, entry: Omit<CommentEntry, 'id'>): CommentEntry | null {
     const thread = sidecar.comments.find(t => t.id === threadId);
     if (!thread) {
+      return null;
+    }
+    if (thread.status === 'resolved') {
       return null;
     }
 
@@ -223,6 +233,39 @@ export class SidecarManager {
   }
 
   /**
+   * Resolve a discussion thread. Repeated calls are idempotent so the
+   * original resolver and timestamp are preserved.
+   */
+  resolveThread(
+    sidecar: SidecarFile,
+    threadId: string,
+    author: string,
+    resolvedAt = new Date().toISOString(),
+  ): CommentThread | null {
+    const thread = sidecar.comments.find(t => t.id === threadId);
+    if (!thread) { return null; }
+    if (thread.status === 'resolved') { return thread; }
+
+    thread.status = 'resolved';
+    thread.resolvedBy = author;
+    thread.resolvedAt = resolvedAt;
+    return thread;
+  }
+
+  /**
+   * Reopen a resolved discussion and clear its resolution metadata.
+   */
+  reopenThread(sidecar: SidecarFile, threadId: string): CommentThread | null {
+    const thread = sidecar.comments.find(t => t.id === threadId);
+    if (!thread) { return null; }
+
+    thread.status = 'open';
+    delete thread.resolvedBy;
+    delete thread.resolvedAt;
+    return thread;
+  }
+
+  /**
    * Validate sidecar file structure
    */
   private validateSidecar(data: unknown): data is SidecarFile {
@@ -243,6 +286,34 @@ export class SidecarManager {
     }
     
     return true;
+  }
+
+  /**
+   * Upgrade legacy v2.0 threads in memory without forcing a write on read.
+   *
+   * Older sidecars stored `stale` in the lifecycle `status` field. The modern
+   * model keeps lifecycle and anchor health separate, so legacy stale threads
+   * become open discussions with a stale anchor.
+   */
+  private normalizeSidecar(sidecar: SidecarFile): SidecarFile {
+    for (const thread of sidecar.comments) {
+      const legacyStatus = thread.status as ThreadStatus | 'stale';
+      const storedAnchorStatus = thread.anchorStatus as AnchorStatus | undefined;
+
+      if (legacyStatus === 'stale') {
+        thread.status = 'open';
+        thread.anchorStatus = 'stale';
+      } else {
+        thread.status = legacyStatus === 'resolved' ? 'resolved' : 'open';
+        thread.anchorStatus = storedAnchorStatus === 'stale' ? 'stale' : 'current';
+      }
+
+      if (thread.status === 'open') {
+        delete thread.resolvedBy;
+        delete thread.resolvedAt;
+      }
+    }
+    return sidecar;
   }
 }
 

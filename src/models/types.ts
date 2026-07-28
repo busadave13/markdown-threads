@@ -51,8 +51,11 @@ export interface CommentEntry {
   reactions?: string[];
 }
 
-/** Status of a comment thread */
-export type ThreadStatus = 'open' | 'stale';
+/** Lifecycle status of a comment thread */
+export type ThreadStatus = 'open' | 'resolved';
+
+/** Health of the thread's text anchor within the current document */
+export type AnchorStatus = 'current' | 'stale';
 
 /** A comment thread anchored to selected text in a document */
 export interface CommentThread {
@@ -60,8 +63,14 @@ export interface CommentThread {
   id: string;
   /** Anchor information for locating this thread */
   anchor: CommentAnchor;
-  /** Current status of the thread */
+  /** Whether the discussion is active or resolved */
   status: ThreadStatus;
+  /** Whether the selected text can still be located. Defaults to current for older sidecars. */
+  anchorStatus?: AnchorStatus;
+  /** Git user name that resolved the thread */
+  resolvedBy?: string;
+  /** ISO-8601 timestamp when the thread was resolved */
+  resolvedAt?: string;
   /** All comments in this thread */
   thread: CommentEntry[];
   /** Highlight color for the selected text (hex, e.g. "#FFD700") */

@@ -33,6 +33,11 @@ export class PreviewPanel implements vscode.Disposable {
   private _sidebarVisible = true;
   private readonly styleUri: vscode.Uri;
   private readonly markdownItUri: vscode.Uri;
+  private readonly statusIconUris: {
+    open: vscode.Uri;
+    resolved: vscode.Uri;
+    stale: vscode.Uri;
+  };
   private readonly docDirUri: () => vscode.Uri;
 
   // ───────────────── public API ─────────────────
@@ -97,6 +102,17 @@ export class PreviewPanel implements vscode.Disposable {
     this.markdownItUri = panel.webview.asWebviewUri(
       vscode.Uri.joinPath(PreviewPanel.extensionUri!, 'media', 'markdown-it.min.js')
     );
+    this.statusIconUris = {
+      open: panel.webview.asWebviewUri(
+        vscode.Uri.joinPath(PreviewPanel.extensionUri!, 'media', 'comment-bubble.svg')
+      ),
+      resolved: panel.webview.asWebviewUri(
+        vscode.Uri.joinPath(PreviewPanel.extensionUri!, 'media', 'comment-resolved.svg')
+      ),
+      stale: panel.webview.asWebviewUri(
+        vscode.Uri.joinPath(PreviewPanel.extensionUri!, 'media', 'comment-stale.svg')
+      ),
+    };
     this.docDirUri = () => {
       const dirUri = vscode.Uri.file(path.dirname(this.document.uri.fsPath));
       return panel.webview.asWebviewUri(dirUri);
@@ -236,6 +252,7 @@ export class PreviewPanel implements vscode.Disposable {
         sidecarManager.addThread(sidecar, {
           anchor,
           status: 'open',
+          anchorStatus: 'current',
           thread: [{ id: uuidv4(), author, body, created: now, edited: null }],
         });
 
@@ -259,6 +276,33 @@ export class PreviewPanel implements vscode.Disposable {
           created: new Date().toISOString(),
           edited: null,
         });
+
+        await sidecarManager.writeSidecar(this.document.uri.fsPath, sidecar, 'preview');
+        await this.update();
+        break;
+      }
+
+      case 'resolveThread': {
+        const threadId = msg.threadId as string;
+        if (!threadId) { return; }
+
+        const author = await gitService.getUserName();
+        const sidecar = await sidecarManager.readSidecar(this.document.uri.fsPath);
+        if (!sidecar) { return; }
+        if (!sidecarManager.resolveThread(sidecar, threadId, author)) { return; }
+
+        await sidecarManager.writeSidecar(this.document.uri.fsPath, sidecar, 'preview');
+        await this.update();
+        break;
+      }
+
+      case 'reopenThread': {
+        const threadId = msg.threadId as string;
+        if (!threadId) { return; }
+
+        const sidecar = await sidecarManager.readSidecar(this.document.uri.fsPath);
+        if (!sidecar) { return; }
+        if (!sidecarManager.reopenThread(sidecar, threadId)) { return; }
 
         await sidecarManager.writeSidecar(this.document.uri.fsPath, sidecar, 'preview');
         await this.update();
@@ -438,11 +482,11 @@ export class PreviewPanel implements vscode.Disposable {
     if (sidecar) {
       // Stale detection updates anchors in-place when text moves
       const { updates: staleUpdates, anchorsMoved } = anchorEngine.detectStaleThreads(rawMarkdown, sidecar.comments);
-      for (const { thread, newStatus } of staleUpdates) {
-        thread.status = newStatus;
+      for (const { thread, newAnchorStatus } of staleUpdates) {
+        thread.anchorStatus = newAnchorStatus;
       }
       threads = sidecar.comments;
-      // Persist any anchor/status updates (including drift)
+      // Persist any anchor-health updates (including drift)
       if (staleUpdates.length > 0 || anchorsMoved) {
         await sidecarManager.writeSidecar(this.document.uri.fsPath, sidecar, 'internal');
       }
@@ -463,6 +507,9 @@ export class PreviewPanel implements vscode.Disposable {
         displayText: t.anchor.displayText ?? t.anchor.selectedText,
         occurrenceIndex: sameTextBefore,
         status: t.status,
+        anchorStatus: t.anchorStatus ?? 'current',
+        resolvedBy: t.resolvedBy,
+        resolvedAt: t.resolvedAt,
         color: t.color,
         thread: t.thread,
         startOffset: t.anchor.markdownRange.startOffset,
@@ -487,7 +534,10 @@ export class PreviewPanel implements vscode.Disposable {
       selectedText: string;
       displayText: string;
       occurrenceIndex: number;
-      status: string;
+      status: AppCommentThread['status'];
+      anchorStatus: NonNullable<AppCommentThread['anchorStatus']>;
+      resolvedBy?: string;
+      resolvedAt?: string;
       color?: string;
       thread: Array<{ id: string; author: string; body: string; created: string; edited: string | null }>;
       startOffset: number;
@@ -499,6 +549,12 @@ export class PreviewPanel implements vscode.Disposable {
     const cspSource = this.panel.webview.cspSource;
     const threadsJson = JSON.stringify(threads).replace(/</g, '\\u003c');
     const userJson = JSON.stringify(currentUser).replace(/</g, '\\u003c');
+    const documentStateKeyJson = JSON.stringify(this.document.uri.toString()).replace(/</g, '\\u003c');
+    const statusIconsJson = JSON.stringify({
+      open: this.statusIconUris.open.toString(),
+      resolved: this.statusIconUris.resolved.toString(),
+      stale: this.statusIconUris.stale.toString(),
+    }).replace(/</g, '\\u003c');
     const docTitle = path.basename(this.document.uri.fsPath);
     const docDirBase = this.docDirUri().toString();
 
@@ -538,6 +594,7 @@ export class PreviewPanel implements vscode.Disposable {
     <div id="sidebar">
       <div class="sidebar-header">
         <span>Comments <span id="thread-count-badge" class="thread-count-badge"></span></span>
+        <span id="thread-status-summary" class="thread-status-summary"></span>
       </div>
       <div id="sidebar-content"></div>
     </div>
@@ -550,8 +607,10 @@ export class PreviewPanel implements vscode.Disposable {
   <script nonce="${nonce}">
     const threads = ${threadsJson};
     const currentUser = ${userJson};
+    const statusIcons = ${statusIconsJson};
     const rawMarkdown = ${JSON.stringify(rawMarkdown)};
     const docDirBase = ${JSON.stringify(docDirBase)};
+    const documentStateKey = ${documentStateKeyJson};
 ${PREVIEW_JS}
   </script>
 </body>
@@ -601,6 +660,36 @@ const PREVIEW_JS = /* js */ `
   const sidebarContent = document.getElementById('sidebar-content');
   const toolbar = document.getElementById('comment-toolbar');
   const toolbarBtn = document.getElementById('toolbar-comment-btn');
+  const initialWebviewState = vscode.getState() || {};
+  const initialScrollState =
+    initialWebviewState.scrollPositions &&
+    initialWebviewState.scrollPositions[documentStateKey];
+  let scrollStateSaveTimer;
+
+  function persistScrollState() {
+    var state = vscode.getState() || {};
+    var scrollPositions = Object.assign({}, state.scrollPositions || {});
+    scrollPositions[documentStateKey] = {
+      content: contentScroll.scrollTop,
+      sidebar: sidebarContent.scrollTop,
+    };
+    vscode.setState(Object.assign({}, state, { scrollPositions: scrollPositions }));
+  }
+
+  function scheduleScrollStateSave() {
+    clearTimeout(scrollStateSaveTimer);
+    scrollStateSaveTimer = setTimeout(persistScrollState, 100);
+  }
+
+  function postHostMessage(message) {
+    // Setting webview.html destroys the current DOM. Persist immediately
+    // instead of relying on the debounced scroll listener to run in time.
+    persistScrollState();
+    vscode.postMessage(message);
+  }
+
+  contentScroll.addEventListener('scroll', scheduleScrollStateSave);
+  sidebarContent.addEventListener('scroll', scheduleScrollStateSave);
 
   // ── client-side markdown rendering ─────────
   function renderMarkdown() {
@@ -745,14 +834,14 @@ const PREVIEW_JS = /* js */ `
 
   // ── refresh button ─────────────────────────
   document.getElementById('refreshBtn').addEventListener('click', function() {
-    vscode.postMessage({ command: 'refresh' });
+    postHostMessage({ command: 'refresh' });
   });
 
   // ── back button ───────────────────────────
   var backBtn = document.getElementById('backBtn');
   if (backBtn) {
     backBtn.addEventListener('click', function() {
-      vscode.postMessage({ command: 'navigateBack' });
+      postHostMessage({ command: 'navigateBack' });
     });
   }
 
@@ -764,7 +853,7 @@ const PREVIEW_JS = /* js */ `
       var isHidden = layout.classList.toggle('sidebar-hidden');
       toggleSidebarBtn.innerHTML = isHidden ? '&#x2630; Show Comments' : '&#x2630; Hide Comments';
       toggleSidebarBtn.title = isHidden ? 'Show comments sidebar' : 'Hide comments sidebar';
-      vscode.postMessage({ command: 'toggleSidebar' });
+      postHostMessage({ command: 'toggleSidebar' });
     });
   }
 
@@ -791,14 +880,14 @@ const PREVIEW_JS = /* js */ `
     var internalDoc = anchor.getAttribute('data-internal-doc');
     if (internalDoc) {
       e.preventDefault();
-      vscode.postMessage({ command: 'openInternalDoc', relativePath: internalDoc });
+      postHostMessage({ command: 'openInternalDoc', relativePath: internalDoc });
       return;
     }
     // External URL — open in simple browser
     var externalUrl = anchor.getAttribute('data-external-url');
     if (externalUrl) {
       e.preventDefault();
-      vscode.postMessage({ command: 'openExternal', url: externalUrl });
+      postHostMessage({ command: 'openExternal', url: externalUrl });
     }
   });
 
@@ -1111,7 +1200,7 @@ const PREVIEW_JS = /* js */ `
       placeholder: 'Comment on selected text...',
       submitLabel: 'Add Comment',
       onSubmit: function(text) {
-        vscode.postMessage({
+        postHostMessage({
           command: 'addComment',
           selectedText: selData.text,
           contentOffset: selData.contentOffset,
@@ -1325,24 +1414,53 @@ const PREVIEW_JS = /* js */ `
     sidebarContent.appendChild(emptyState);
   }
 
+  function createStatusBadge(kind, label, iconUri) {
+    var badge = document.createElement('span');
+    badge.className = 'thread-status-badge ' + kind;
+
+    var icon = document.createElement('img');
+    icon.className = 'thread-status-icon';
+    icon.src = iconUri;
+    icon.alt = '';
+    badge.appendChild(icon);
+
+    var text = document.createElement('span');
+    text.textContent = label;
+    badge.appendChild(text);
+    return badge;
+  }
+
   threads.forEach(function(thread, threadIndex) {
     var status = thread.status;
+    var anchorStatus = thread.anchorStatus || 'current';
     var color = thread.color || getThreadColor(threadIndex);
 
     var block = document.createElement('div');
-    block.className = 'comment-thread-block ' + status;
+    block.className = 'comment-thread-block ' + status +
+      (anchorStatus === 'stale' ? ' anchor-stale' : '');
     block.dataset.threadId = thread.id;
 
-    // Status label (only shown for stale threads)
-    var statusLabel = document.createElement('div');
-    statusLabel.className = 'thread-status-label ' + status;
-    if (status === 'stale') {
-      var statusText = document.createElement('span');
-      statusText.textContent = '\\u26A0 Text Changed';
-      statusLabel.appendChild(statusText);
+    // Lifecycle and anchor health are shown independently.
+    var statusRow = document.createElement('div');
+    statusRow.className = 'thread-status-row';
+    var lifecycleBadge = createStatusBadge(
+      status,
+      status === 'resolved' ? 'Resolved' : 'Open',
+      status === 'resolved' ? statusIcons.resolved : statusIcons.open,
+    );
+    if (status === 'resolved' && thread.resolvedBy) {
+      var resolutionTitle = 'Resolved by ' + thread.resolvedBy;
+      if (thread.resolvedAt) {
+        try { resolutionTitle += ' on ' + new Date(thread.resolvedAt).toLocaleString(); }
+        catch (_) { resolutionTitle += ' on ' + thread.resolvedAt; }
+      }
+      lifecycleBadge.title = resolutionTitle;
     }
-    // statusLabel is appended after the entries (below) so the
-    // author + timestamp header sits at the very top of the card.
+    statusRow.appendChild(lifecycleBadge);
+    if (anchorStatus === 'stale') {
+      statusRow.appendChild(createStatusBadge('stale', 'Text changed', statusIcons.stale));
+    }
+    block.appendChild(statusRow);
 
     // Comment entries
     var entryElements = [];
@@ -1388,7 +1506,7 @@ const PREVIEW_JS = /* js */ `
             placeholder: 'Edit your comment...',
             submitLabel: 'Save',
             onSubmit: function(text) {
-              vscode.postMessage({ command: 'editComment', threadId: thread.id, commentId: entry.id, body: text });
+              postHostMessage({ command: 'editComment', threadId: thread.id, commentId: entry.id, body: text });
             }
           });
           result.textarea.value = entry.body;
@@ -1406,7 +1524,7 @@ const PREVIEW_JS = /* js */ `
         deleteLink.textContent = 'Delete';
         deleteLink.addEventListener('click', function(e) {
           e.stopPropagation();
-          vscode.postMessage({ command: 'deleteComment', threadId: thread.id, commentId: entry.id });
+          postHostMessage({ command: 'deleteComment', threadId: thread.id, commentId: entry.id });
         });
         commentActions.appendChild(deleteLink);
 
@@ -1470,23 +1588,41 @@ const PREVIEW_JS = /* js */ `
     var actionsBar = document.createElement('div');
     actionsBar.className = 'thread-actions';
 
-    var replyBtn = document.createElement('button');
-    replyBtn.className = 'action-link';
-    replyBtn.textContent = '\\u21A9 Reply';
-    replyBtn.addEventListener('click', function() {
-      var existing = block.querySelector('.comment-form');
-      if (existing) { existing.remove(); return; }
-      var result = createCommentForm({
-        placeholder: 'Write a reply...',
-        submitLabel: 'Reply',
-        onSubmit: function(text) {
-          vscode.postMessage({ command: 'replyComment', threadId: thread.id, body: text });
-        }
+    if (status === 'open') {
+      var replyBtn = document.createElement('button');
+      replyBtn.className = 'action-link';
+      replyBtn.textContent = '\\u21A9 Reply';
+      replyBtn.addEventListener('click', function() {
+        var existing = block.querySelector('.comment-form');
+        if (existing) { existing.remove(); return; }
+        var result = createCommentForm({
+          placeholder: 'Write a reply...',
+          submitLabel: 'Reply',
+          onSubmit: function(text) {
+            postHostMessage({ command: 'replyComment', threadId: thread.id, body: text });
+          }
+        });
+        block.appendChild(result.form);
+        result.textarea.focus();
       });
-      block.appendChild(result.form);
-      result.textarea.focus();
-    });
-    actionsBar.appendChild(replyBtn);
+      actionsBar.appendChild(replyBtn);
+
+      var resolveBtn = document.createElement('button');
+      resolveBtn.className = 'action-link resolve-thread';
+      resolveBtn.textContent = '\\u2713 Resolve';
+      resolveBtn.addEventListener('click', function() {
+        postHostMessage({ command: 'resolveThread', threadId: thread.id });
+      });
+      actionsBar.appendChild(resolveBtn);
+    } else {
+      var reopenBtn = document.createElement('button');
+      reopenBtn.className = 'action-link reopen-thread';
+      reopenBtn.textContent = '\\u21BB Reopen';
+      reopenBtn.addEventListener('click', function() {
+        postHostMessage({ command: 'reopenThread', threadId: thread.id });
+      });
+      actionsBar.appendChild(reopenBtn);
+    }
 
     // Delete Thread link — only for the thread creator
     if (thread.thread.length > 0 && thread.thread[0].author === currentUser) {
@@ -1494,22 +1630,27 @@ const PREVIEW_JS = /* js */ `
       deleteThreadLink.className = 'action-link';
       deleteThreadLink.textContent = '\\u2715 Delete Thread';
       deleteThreadLink.addEventListener('click', function() {
-        vscode.postMessage({ command: 'deleteThread', threadId: thread.id });
+        postHostMessage({ command: 'deleteThread', threadId: thread.id });
       });
       actionsBar.appendChild(deleteThreadLink);
     }
 
-    block.appendChild(statusLabel);
     block.appendChild(actionsBar);
     sidebarContent.appendChild(block);
   });
 
-  // ── thread count badge ─────────────────────
-  (function updateThreadCount() {
+  // ── thread counts ──────────────────────────
+  (function updateThreadCounts() {
     var badge = document.getElementById('thread-count-badge');
     if (!badge) { return; }
     badge.textContent = String(threads.length);
     if (threads.length === 0) { badge.style.display = 'none'; }
+
+    var summary = document.getElementById('thread-status-summary');
+    if (!summary) { return; }
+    var openCount = threads.filter(function(thread) { return thread.status === 'open'; }).length;
+    var resolvedCount = threads.filter(function(thread) { return thread.status === 'resolved'; }).length;
+    summary.textContent = openCount + ' Open \\u00B7 ' + resolvedCount + ' Resolved';
   })();
 
   // ── Find / Search feature ──────────────────
@@ -1661,6 +1802,19 @@ const PREVIEW_JS = /* js */ `
       }
     });
   })();
+
+  // Restore only after Markdown, highlights, and comment cards have all been
+  // inserted. The animation frame lets the browser calculate scroll ranges.
+  if (initialScrollState) {
+    requestAnimationFrame(function() {
+      if (Number.isFinite(initialScrollState.content)) {
+        contentScroll.scrollTop = initialScrollState.content;
+      }
+      if (Number.isFinite(initialScrollState.sidebar)) {
+        sidebarContent.scrollTop = initialScrollState.sidebar;
+      }
+    });
+  }
 
 })();
 `;

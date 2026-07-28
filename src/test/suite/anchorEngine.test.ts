@@ -28,6 +28,7 @@ function thread(overrides: Partial<CommentThread> = {}): CommentThread {
     id: overrides.id ?? 'thread-1',
     anchor: overrides.anchor ?? anchorFor('important text'),
     status: overrides.status ?? 'open',
+    anchorStatus: overrides.anchorStatus ?? 'current',
     thread: overrides.thread ?? [
       {
         id: 'entry-1',
@@ -171,32 +172,37 @@ suite('AnchorEngine Test Suite', () => {
     const engine = new AnchorEngine();
     const t = thread({
       status: 'open',
+      anchorStatus: 'current',
       anchor: anchorFor('important text'),
     });
 
     const edited = SAMPLE_MD.replace('important text', 'replaced content');
     const { updates } = engine.detectStaleThreads(edited, [t]);
     assert.strictEqual(updates.length, 1);
-    assert.strictEqual(updates[0].newStatus, 'stale');
+    assert.strictEqual(updates[0].newAnchorStatus, 'stale');
+    assert.strictEqual(t.status, 'open');
   });
 
-  test('detectStaleThreads reverts stale to open when text reappears', () => {
+  test('detectStaleThreads restores stale anchor without changing lifecycle', () => {
     const engine = new AnchorEngine();
     const t = thread({
-      status: 'stale',
+      status: 'resolved',
+      anchorStatus: 'stale',
       anchor: anchorFor('important text'),
     });
 
-    // Text is still there — should revert to open
+    // Text is still there — anchor should become current, thread stays resolved
     const { updates } = engine.detectStaleThreads(SAMPLE_MD, [t]);
     assert.strictEqual(updates.length, 1);
-    assert.strictEqual(updates[0].newStatus, 'open');
+    assert.strictEqual(updates[0].newAnchorStatus, 'current');
+    assert.strictEqual(t.status, 'resolved');
   });
 
   test('detectStaleThreads does not re-report already stale threads', () => {
     const engine = new AnchorEngine();
     const t = thread({
-      status: 'stale',
+      status: 'open',
+      anchorStatus: 'stale',
       anchor: {
         selectedText: 'nonexistent text that is not in the document',
         textContext: { prefix: 'nope', suffix: 'nope' },
@@ -237,8 +243,13 @@ suite('AnchorEngine Test Suite', () => {
       thread({ id: 't1', status: 'open', anchor: anchorFor('GET /users') }),
       // open, text will be removed → stale
       thread({ id: 't2', status: 'open', anchor: anchorFor('JWT tokens') }),
-      // stale, text present → open
-      thread({ id: 't4', status: 'stale', anchor: anchorFor('GET /users') }),
+      // resolved with stale anchor, text present → current but still resolved
+      thread({
+        id: 't4',
+        status: 'resolved',
+        anchorStatus: 'stale',
+        anchor: anchorFor('GET /users'),
+      }),
     ];
 
     const edited = SAMPLE_MD.replace('JWT tokens', 'OAuth2 tokens');
@@ -246,14 +257,31 @@ suite('AnchorEngine Test Suite', () => {
 
     const t2Update = updates.find(u => u.thread.id === 't2');
     assert.ok(t2Update);
-    assert.strictEqual(t2Update!.newStatus, 'stale');
+    assert.strictEqual(t2Update!.newAnchorStatus, 'stale');
 
     const t4Update = updates.find(u => u.thread.id === 't4');
     assert.ok(t4Update);
-    assert.strictEqual(t4Update!.newStatus, 'open');
+    assert.strictEqual(t4Update!.newAnchorStatus, 'current');
+    assert.strictEqual(t4Update!.thread.status, 'resolved');
 
     // t1 should not appear in updates
     assert.ok(!updates.find(u => u.thread.id === 't1'));
+  });
+
+  test('detectStaleThreads never overwrites resolved lifecycle when text disappears', () => {
+    const engine = new AnchorEngine();
+    const t = thread({
+      status: 'resolved',
+      anchorStatus: 'current',
+      anchor: anchorFor('important text'),
+    });
+
+    const edited = SAMPLE_MD.replace('important text', 'replaced content');
+    const { updates } = engine.detectStaleThreads(edited, [t]);
+
+    assert.strictEqual(updates.length, 1);
+    assert.strictEqual(updates[0].newAnchorStatus, 'stale');
+    assert.strictEqual(t.status, 'resolved');
   });
 
   // ── Duplicate text handling ──────────────────────────────────────

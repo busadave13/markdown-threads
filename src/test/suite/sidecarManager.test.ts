@@ -32,6 +32,7 @@ function threadStub(overrides: Partial<Omit<CommentThread, 'id'>> = {}): Omit<Co
   return {
     anchor: makeAnchor(),
     status: 'open',
+    anchorStatus: 'current',
     thread: [
       {
         id: 'entry-1',
@@ -88,6 +89,7 @@ suite('SidecarManager Test Suite', () => {
     assert.ok(added.id, 'thread must receive an id');
     assert.strictEqual(added.anchor.selectedText, 'important text');
     assert.strictEqual(added.status, 'open');
+    assert.strictEqual(added.anchorStatus, 'current');
     assert.strictEqual(added.thread.length, 1);
   });
 
@@ -133,6 +135,79 @@ suite('SidecarManager Test Suite', () => {
     });
 
     assert.strictEqual(reply, null);
+  });
+
+  test('addReply rejects replies to resolved threads', () => {
+    const mgr = makeSidecar();
+    const sc = emptySidecar();
+    const thread = mgr.addThread(sc, threadStub({ status: 'resolved' }));
+
+    const reply = mgr.addReply(sc, thread.id, {
+      author: 'bob',
+      body: 'This should require reopening first.',
+      created: new Date().toISOString(),
+      edited: null,
+    });
+
+    assert.strictEqual(reply, null);
+    assert.strictEqual(thread.thread.length, 1);
+  });
+
+  // ── resolve / reopen ─────────────────────────────────────────────
+
+  test('resolveThread records resolver and timestamp without changing anchor health', () => {
+    const mgr = makeSidecar();
+    const sc = emptySidecar();
+    const thread = mgr.addThread(sc, threadStub({ anchorStatus: 'stale' }));
+    const resolvedAt = '2026-07-28T15:00:00.000Z';
+
+    const resolved = mgr.resolveThread(sc, thread.id, 'bob', resolvedAt);
+
+    assert.strictEqual(resolved, thread);
+    assert.strictEqual(thread.status, 'resolved');
+    assert.strictEqual(thread.anchorStatus, 'stale');
+    assert.strictEqual(thread.resolvedBy, 'bob');
+    assert.strictEqual(thread.resolvedAt, resolvedAt);
+  });
+
+  test('resolveThread is idempotent and preserves original resolution metadata', () => {
+    const mgr = makeSidecar();
+    const sc = emptySidecar();
+    const thread = mgr.addThread(sc, threadStub());
+
+    mgr.resolveThread(sc, thread.id, 'alice', '2026-07-28T15:00:00.000Z');
+    mgr.resolveThread(sc, thread.id, 'bob', '2026-07-28T16:00:00.000Z');
+
+    assert.strictEqual(thread.resolvedBy, 'alice');
+    assert.strictEqual(thread.resolvedAt, '2026-07-28T15:00:00.000Z');
+  });
+
+  test('resolveThread returns null for unknown thread', () => {
+    const mgr = makeSidecar();
+    assert.strictEqual(
+      mgr.resolveThread(emptySidecar(), 'missing', 'alice'),
+      null,
+    );
+  });
+
+  test('reopenThread clears resolution metadata and preserves anchor health', () => {
+    const mgr = makeSidecar();
+    const sc = emptySidecar();
+    const thread = mgr.addThread(sc, threadStub({ anchorStatus: 'stale' }));
+    mgr.resolveThread(sc, thread.id, 'alice', '2026-07-28T15:00:00.000Z');
+
+    const reopened = mgr.reopenThread(sc, thread.id);
+
+    assert.strictEqual(reopened, thread);
+    assert.strictEqual(thread.status, 'open');
+    assert.strictEqual(thread.anchorStatus, 'stale');
+    assert.strictEqual(thread.resolvedBy, undefined);
+    assert.strictEqual(thread.resolvedAt, undefined);
+  });
+
+  test('reopenThread returns null for unknown thread', () => {
+    const mgr = makeSidecar();
+    assert.strictEqual(mgr.reopenThread(emptySidecar(), 'missing'), null);
   });
 
   // ── deleteThread ─────────────────────────────────────────────────
@@ -291,8 +366,84 @@ suite('SidecarManager Test Suite', () => {
     assert.strictEqual(loaded!.version, '2.0');
     assert.strictEqual(loaded!.comments.length, 1);
     assert.strictEqual(loaded!.comments[0].anchor.selectedText, 'important text');
+    assert.strictEqual(loaded!.comments[0].anchorStatus, 'current');
 
     // Cleanup
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test('readSidecar migrates legacy stale lifecycle into independent anchor health', async () => {
+    const mgr = makeSidecar();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sidecar-test-'));
+    const docPath = path.join(tmpDir, 'legacy.md');
+    const sidecarPath = mgr.getSidecarPath(docPath);
+    const legacyThread = {
+      ...threadStub(),
+      id: 'legacy-thread',
+      status: 'stale',
+    };
+    delete (legacyThread as { anchorStatus?: string }).anchorStatus;
+    fs.writeFileSync(sidecarPath, JSON.stringify({
+      doc: 'legacy.md',
+      version: '2.0',
+      comments: [legacyThread],
+    }), 'utf-8');
+
+    const loaded = await mgr.readSidecar(docPath);
+
+    assert.ok(loaded);
+    assert.strictEqual(loaded!.comments[0].status, 'open');
+    assert.strictEqual(loaded!.comments[0].anchorStatus, 'stale');
+    assert.strictEqual(
+      JSON.parse(fs.readFileSync(sidecarPath, 'utf-8')).comments[0].status,
+      'stale',
+      'migration should not rewrite a sidecar merely by reading it',
+    );
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test('readSidecar defaults missing anchorStatus to current', async () => {
+    const mgr = makeSidecar();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sidecar-test-'));
+    const docPath = path.join(tmpDir, 'legacy-open.md');
+    const sidecarPath = mgr.getSidecarPath(docPath);
+    const legacyThread = {
+      ...threadStub(),
+      id: 'legacy-open-thread',
+    };
+    delete (legacyThread as { anchorStatus?: string }).anchorStatus;
+    fs.writeFileSync(sidecarPath, JSON.stringify({
+      doc: 'legacy-open.md',
+      version: '2.0',
+      comments: [legacyThread],
+    }), 'utf-8');
+
+    const loaded = await mgr.readSidecar(docPath);
+
+    assert.ok(loaded);
+    assert.strictEqual(loaded!.comments[0].status, 'open');
+    assert.strictEqual(loaded!.comments[0].anchorStatus, 'current');
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test('resolved thread metadata survives a file round-trip', async () => {
+    const mgr = makeSidecar();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sidecar-test-'));
+    const docPath = path.join(tmpDir, 'resolved.md');
+    const sc = emptySidecar('resolved.md');
+    const thread = mgr.addThread(sc, threadStub());
+    mgr.resolveThread(sc, thread.id, 'alice', '2026-07-28T15:00:00.000Z');
+
+    await mgr.writeSidecar(docPath, sc);
+    const loaded = await mgr.readSidecar(docPath);
+
+    assert.ok(loaded);
+    assert.strictEqual(loaded!.comments[0].status, 'resolved');
+    assert.strictEqual(loaded!.comments[0].resolvedBy, 'alice');
+    assert.strictEqual(loaded!.comments[0].resolvedAt, '2026-07-28T15:00:00.000Z');
+
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 

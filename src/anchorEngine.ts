@@ -1,4 +1,10 @@
-import type { CommentAnchor, CommentThread, MarkdownRange, TextContext } from './models/types';
+import type {
+  AnchorStatus,
+  CommentAnchor,
+  CommentThread,
+  MarkdownRange,
+  TextContext,
+} from './models/types';
 
 const CONTEXT_CHARS = 40;
 const SEARCH_WINDOW = 500;
@@ -122,22 +128,27 @@ export class AnchorEngine {
   /**
    * Detect threads whose anchors have drifted or can no longer be found.
    * Updates anchors in-place when re-anchoring succeeds at a new offset.
-   * Returns a list of status changes to apply and whether any anchors moved.
+   * Returns anchor-health changes to apply and whether any anchors moved.
+   * Discussion lifecycle (open/resolved) is deliberately left untouched.
    */
   detectStaleThreads(
     currentSource: string,
     threads: CommentThread[],
-  ): { updates: { thread: CommentThread; newStatus: 'stale' | 'open' }[]; anchorsMoved: boolean } {
-    const updates: { thread: CommentThread; newStatus: 'stale' | 'open' }[] = [];
+  ): {
+    updates: { thread: CommentThread; newAnchorStatus: AnchorStatus }[];
+    anchorsMoved: boolean;
+  } {
+    const updates: { thread: CommentThread; newAnchorStatus: AnchorStatus }[] = [];
     let anchorsMoved = false;
 
     for (const thread of threads) {
       const result = this.anchorComment(thread.anchor, currentSource);
+      const anchorStatus = thread.anchorStatus ?? 'current';
 
       if (!result) {
         // Text can no longer be found → stale / orphaned
-        if (thread.status !== 'stale') {
-          updates.push({ thread, newStatus: 'stale' });
+        if (anchorStatus !== 'stale') {
+          updates.push({ thread, newAnchorStatus: 'stale' });
         }
       } else {
         // Check if offsets moved
@@ -152,9 +163,9 @@ export class AnchorEngine {
           currentSource, result.startOffset, result.endOffset,
         );
 
-        if (thread.status === 'stale') {
-          // Successfully re-anchored → open again
-          updates.push({ thread, newStatus: 'open' });
+        if (anchorStatus === 'stale') {
+          // Successfully re-anchored → anchor is current again
+          updates.push({ thread, newAnchorStatus: 'current' });
         }
       }
     }
