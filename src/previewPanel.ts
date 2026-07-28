@@ -524,6 +524,24 @@ export class PreviewPanel implements vscode.Disposable {
             <button class="refresh-btn" id="refreshBtn" title="Refresh document">&#x21bb; Refresh</button>
           </div>
         </div>
+        <div class="outline-navigator" id="outlineNavigator">
+          <button
+            class="outline-toggle"
+            id="outlineToggle"
+            type="button"
+            aria-haspopup="true"
+            aria-expanded="false"
+            aria-controls="outlineMenu"
+          >
+            <span class="outline-toggle-prefix">Section</span>
+            <span class="outline-current-section" id="outlineCurrentSection">Top of document</span>
+            <span class="outline-chevron" aria-hidden="true">&#x2304;</span>
+          </button>
+          <div class="outline-menu" id="outlineMenu">
+            <div class="outline-menu-header">Document outline</div>
+            <nav class="outline-list" id="outlineList" aria-label="Document outline"></nav>
+          </div>
+        </div>
       </div>
       <div class="find-bar" id="findBar">
         <input type="text" id="findInput" placeholder="Find in document\u2026" autocomplete="off" />
@@ -601,6 +619,16 @@ const PREVIEW_JS = /* js */ `
   const sidebarContent = document.getElementById('sidebar-content');
   const toolbar = document.getElementById('comment-toolbar');
   const toolbarBtn = document.getElementById('toolbar-comment-btn');
+  const docHeader = document.querySelector('.doc-header');
+  const outlineNavigator = document.getElementById('outlineNavigator');
+  const outlineToggle = document.getElementById('outlineToggle');
+  const outlineMenu = document.getElementById('outlineMenu');
+  const outlineList = document.getElementById('outlineList');
+  const outlineCurrentSection = document.getElementById('outlineCurrentSection');
+  var outlineHeadings = [];
+  var outlineItems = [];
+  var activeOutlineIndex = -2;
+  var outlineUpdateFrame;
 
   // ── client-side markdown rendering ─────────
   function renderMarkdown() {
@@ -723,8 +751,153 @@ const PREVIEW_JS = /* js */ `
         securityLevel: 'strict',
       });
     }
+
+    initializeOutline();
   }
   renderMarkdown();
+
+  // ── document outline ──────────────────────
+  function setOutlineMenuOpen(open) {
+    if (!outlineMenu || !outlineToggle || outlineToggle.disabled) { return; }
+    outlineMenu.classList.toggle('visible', open);
+    outlineToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) {
+      scrollActiveOutlineItemIntoView();
+    }
+  }
+
+  function scrollActiveOutlineItemIntoView() {
+    if (!outlineMenu || !outlineMenu.classList.contains('visible')) { return; }
+    if (!outlineList || activeOutlineIndex < 0) { return; }
+    var item = outlineItems[activeOutlineIndex];
+    if (!item) { return; }
+
+    var itemTop = item.offsetTop;
+    var itemBottom = itemTop + item.offsetHeight;
+    var visibleTop = outlineList.scrollTop;
+    var visibleBottom = visibleTop + outlineList.clientHeight;
+    if (itemTop < visibleTop) {
+      outlineList.scrollTop = itemTop;
+    } else if (itemBottom > visibleBottom) {
+      outlineList.scrollTop = itemBottom - outlineList.clientHeight;
+    }
+  }
+
+  function setActiveOutlineIndex(index) {
+    if (index === activeOutlineIndex) { return; }
+    activeOutlineIndex = index;
+
+    var heading = index >= 0 ? outlineHeadings[index] : null;
+    var title = heading && heading.textContent
+      ? heading.textContent.trim()
+      : 'Top of document';
+    outlineCurrentSection.textContent = title;
+    outlineCurrentSection.title = title;
+
+    outlineItems.forEach(function(item, itemIndex) {
+      var isActive = itemIndex === index;
+      item.classList.toggle('active', isActive);
+      if (isActive) {
+        item.setAttribute('aria-current', 'location');
+      } else {
+        item.removeAttribute('aria-current');
+      }
+    });
+    scrollActiveOutlineItemIntoView();
+  }
+
+  function updateOutlineActiveSection() {
+    outlineUpdateFrame = undefined;
+    if (outlineHeadings.length === 0) {
+      return;
+    }
+    if (!docHeader) {
+      setActiveOutlineIndex(-1);
+      return;
+    }
+
+    var threshold = docHeader.getBoundingClientRect().bottom + 24;
+    var activeIndex = -1;
+    for (var i = 0; i < outlineHeadings.length; i++) {
+      if (outlineHeadings[i].getBoundingClientRect().top <= threshold) {
+        activeIndex = i;
+      } else {
+        break;
+      }
+    }
+    setActiveOutlineIndex(activeIndex);
+  }
+
+  function scheduleOutlineActiveUpdate() {
+    if (outlineUpdateFrame !== undefined) { return; }
+    outlineUpdateFrame = requestAnimationFrame(updateOutlineActiveSection);
+  }
+
+  function initializeOutline() {
+    if (!outlineList || !outlineToggle || !outlineCurrentSection) { return; }
+
+    outlineHeadings = Array.from(contentEl.querySelectorAll('h1, h2, h3, h4, h5, h6'));
+    outlineItems = [];
+    activeOutlineIndex = -2;
+    outlineList.replaceChildren();
+
+    if (outlineHeadings.length === 0) {
+      outlineToggle.disabled = true;
+      outlineToggle.setAttribute('aria-expanded', 'false');
+      outlineMenu.classList.remove('visible');
+      outlineCurrentSection.textContent = 'No sections';
+      outlineCurrentSection.title = '';
+      return;
+    }
+
+    outlineToggle.disabled = false;
+    var minLevel = Math.min.apply(null, outlineHeadings.map(function(heading) {
+      return Number(heading.tagName.substring(1)) || 1;
+    }));
+
+    outlineHeadings.forEach(function(heading, index) {
+      var level = Number(heading.tagName.substring(1)) || minLevel;
+      var title = heading.textContent ? heading.textContent.trim() : '';
+      var item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'outline-item';
+      item.textContent = title || 'Untitled section';
+      item.title = title || 'Untitled section';
+      item.style.paddingLeft = (9 + Math.max(0, level - minLevel) * 14) + 'px';
+      item.addEventListener('click', function() {
+        setOutlineMenuOpen(false);
+        heading.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        setActiveOutlineIndex(index);
+      });
+      outlineItems.push(item);
+      outlineList.appendChild(item);
+    });
+
+    scheduleOutlineActiveUpdate();
+  }
+
+  contentScroll.addEventListener('scroll', scheduleOutlineActiveUpdate);
+
+  if (outlineToggle) {
+    outlineToggle.addEventListener('click', function() {
+      setOutlineMenuOpen(!outlineMenu.classList.contains('visible'));
+    });
+  }
+
+  document.addEventListener('mousedown', function(event) {
+    if (outlineMenu && outlineMenu.classList.contains('visible') &&
+        outlineNavigator && !outlineNavigator.contains(event.target)) {
+      setOutlineMenuOpen(false);
+    }
+  });
+
+  document.addEventListener('keydown', function(event) {
+    if (event.key === 'Escape' && outlineMenu && outlineMenu.classList.contains('visible')) {
+      event.preventDefault();
+      setOutlineMenuOpen(false);
+      outlineToggle.focus();
+    }
+  });
 
   // ── handle messages from extension host (e.g., scrollToFragment) ──
   window.addEventListener('message', function(event) {
@@ -1544,6 +1717,7 @@ const PREVIEW_JS = /* js */ `
     function clearHighlights() {
       if (originalContentHTML) {
         contentEl.innerHTML = originalContentHTML;
+        initializeOutline();
       }
       matches = [];
       currentMatch = -1;
@@ -1634,7 +1808,10 @@ const PREVIEW_JS = /* js */ `
     var debounceTimer;
     findInput.addEventListener('input', function() {
       clearTimeout(debounceTimer);
-      if (originalContentHTML) { contentEl.innerHTML = originalContentHTML; }
+      if (originalContentHTML) {
+        contentEl.innerHTML = originalContentHTML;
+        initializeOutline();
+      }
       debounceTimer = setTimeout(function() {
         originalContentHTML = contentEl.innerHTML;
         highlightMatches(findInput.value);

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Built-in Markdown outline** — The sticky preview header shows the current section and opens a nested heading list for one-click document navigation.
+
 ## 1.0.3
 
 ### Added
