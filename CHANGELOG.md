@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Open and Resolved comment states** — Any reviewer can resolve a thread or reopen it later. Resolved threads retain their history, record who resolved them and when, and no longer accept replies until reopened.
+- **Explicit status badges and counts** — Comment cards now show SVG-backed Open/Resolved badges, while the sidebar header shows separate open and resolved totals.
+
+### Changed
+
+- **Anchor health is independent from discussion state** — A thread can be Open or Resolved whether or not its selected text still exists. Missing text is shown with a separate **Text changed** badge.
+- **Backward-compatible sidecars** — Existing `status: "stale"` threads are interpreted as open discussions with stale anchors and migrate to the split status model on their next write.
+
+### Fixed
+
+- **Preview scroll position after comment actions** — Adding, editing, deleting, resolving, or replying to a comment no longer sends a long document back to the beginning. Reading and sidebar positions are restored separately for each document.
+
 ## 1.0.3
 
 ### Added

@@ -343,6 +343,7 @@ body.resizing {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
 }
 
 .thread-count-badge {
@@ -353,6 +354,13 @@ body.resizing {
   padding: 1px 7px;
   border-radius: 8px;
   margin-left: 6px;
+}
+
+.thread-status-summary {
+  color: var(--vscode-descriptionForeground);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
 }
 
 #sidebar-content {
@@ -401,20 +409,52 @@ body.resizing {
 .comment-thread-block.focused {
   box-shadow: 0 0 0 1px var(--vscode-focusBorder, #007fd4);
 }
-.comment-thread-block.stale    { border-left-color: var(--vscode-editorWarning-foreground, #cca700); }
+.comment-thread-block.resolved {
+  border-left-color: var(--vscode-testing-iconPassed, #89d185);
+  background: color-mix(
+    in srgb,
+    var(--vscode-testing-iconPassed, #89d185) 6%,
+    var(--vscode-editor-inactiveSelectionBackground, rgba(127,127,127,.06))
+  );
+}
 
-.thread-status-label {
+.thread-status-row {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.thread-status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-size: 11px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: .5px;
-  margin-bottom: 6px;
+  line-height: 1;
+  padding: 3px 7px 3px 5px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  background: color-mix(in srgb, currentColor 8%, transparent);
 }
-.thread-status-label.open     { color: var(--vscode-editorInfo-foreground, #3794ff); }
-.thread-status-label.stale    { color: var(--vscode-editorWarning-foreground, #cca700); }
+.thread-status-badge.open {
+  color: var(--vscode-editorInfo-foreground, #3794ff);
+}
+.thread-status-badge.resolved {
+  color: var(--vscode-testing-iconPassed, #89d185);
+}
+.thread-status-badge.stale {
+  color: var(--vscode-editorWarning-foreground, #cca700);
+}
+.thread-status-icon {
+  display: block;
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+}
 
 .comment-entry { padding: 6px 0; }
 .comment-entry + .comment-entry {
@@ -517,6 +557,10 @@ body.resizing {
 }
 .action-link:hover {
   text-decoration: underline;
+}
+.action-link.resolve-thread,
+.action-link.reopen-thread {
+  color: var(--vscode-testing-iconPassed, #73c991);
 }
 
 /* ── collapsed thread divider ──────────────── */
