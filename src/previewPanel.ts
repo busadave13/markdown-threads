@@ -195,8 +195,8 @@ export class PreviewPanel implements vscode.Disposable {
   private async handleWebViewMessage(msg: { command: string; [key: string]: unknown }): Promise<void> {
     switch (msg.command) {
       case 'scrollState': {
-        // Track the reading pane scroll position so it can be restored
-        // after update() replaces the whole webview HTML.
+        // Remember the preview's scroll position (the webview reports its
+        // #content-scroll pane) so it survives update() replacing the HTML.
         this._lastScrollTop = typeof msg.top === 'number' ? msg.top : 0;
         this._lastScrollDocUri = this.document.uri.toString();
         break;
@@ -515,8 +515,9 @@ export class PreviewPanel implements vscode.Disposable {
     const docTitle = path.basename(this.document.uri.fsPath);
     const docDirBase = this.docDirUri().toString();
 
-    // Restore scroll position across full webview re-renders, but only when
-    // it belongs to the same document (not after switching files).
+    // Scroll position to inject into the rendered preview: the remembered
+    // one when it belongs to this same document, 0 when the document
+    // changed (a newly opened file starts at the top).
     const restoreScrollTop = this._lastScrollDocUri === this.document.uri.toString()
       ? this._lastScrollTop
       : 0;
@@ -571,7 +572,7 @@ export class PreviewPanel implements vscode.Disposable {
     const currentUser = ${userJson};
     const rawMarkdown = ${JSON.stringify(rawMarkdown)};
     const docDirBase = ${JSON.stringify(docDirBase)};
-    const initialScrollTop = ${restoreScrollTop};
+    const restoreScrollTop = ${restoreScrollTop};
 ${PREVIEW_JS}
   </script>
 </body>
@@ -750,16 +751,16 @@ const PREVIEW_JS = /* js */ `
   // The extension host replaces the whole webview HTML after actions like
   // adding a comment. Report our scroll position continuously (throttled)
   // and restore it after the re-render completes.
-  function restoreInitialScroll() {
-    if (initialScrollTop > 0) {
-      contentScroll.scrollTop = initialScrollTop;
+  function restoreScrollPosition() {
+    if (restoreScrollTop > 0) {
+      contentScroll.scrollTop = restoreScrollTop;
     }
   }
-  restoreInitialScroll();
+  restoreScrollPosition();
   window.addEventListener('load', function() {
     // Re-apply once after late-loading assets (images, diagrams) finish,
     // since they can change the content height after the first render.
-    restoreInitialScroll();
+    restoreScrollPosition();
   }, { once: true });
 
   var scrollReportTimer;
