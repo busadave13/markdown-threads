@@ -31,6 +31,11 @@ export class PreviewPanel implements vscode.Disposable {
   private _navHistory: vscode.Uri[] = [];
   /** Whether the comment sidebar is visible (session-level state) */
   private _sidebarVisible = true;
+  /** Last scroll position reported by the webview, used to restore scroll
+   *  after a full webview re-render (e.g. after adding a comment) */
+  private _lastScrollTop = 0;
+  /** Document the last reported scroll position belongs to */
+  private _lastScrollDocUri: string | undefined;
   private readonly styleUri: vscode.Uri;
   private readonly markdownItUri: vscode.Uri;
   private readonly docDirUri: () => vscode.Uri;
@@ -189,6 +194,14 @@ export class PreviewPanel implements vscode.Disposable {
 
   private async handleWebViewMessage(msg: { command: string; [key: string]: unknown }): Promise<void> {
     switch (msg.command) {
+      case 'scrollState': {
+        // Remember the preview's scroll position (the webview reports its
+        // #content-scroll pane) so it survives update() replacing the HTML.
+        this._lastScrollTop = typeof msg.top === 'number' ? msg.top : 0;
+        this._lastScrollDocUri = this.document.uri.toString();
+        break;
+      }
+
       case 'refresh': {
         await this.update();
         break;
@@ -502,6 +515,13 @@ export class PreviewPanel implements vscode.Disposable {
     const docTitle = path.basename(this.document.uri.fsPath);
     const docDirBase = this.docDirUri().toString();
 
+    // Scroll position to inject into the rendered preview: the remembered
+    // one when it belongs to this same document, 0 when the document
+    // changed (a newly opened file starts at the top).
+    const restoreScrollTop = this._lastScrollDocUri === this.document.uri.toString()
+      ? this._lastScrollTop
+      : 0;
+
     return /* html */ `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -552,6 +572,7 @@ export class PreviewPanel implements vscode.Disposable {
     const currentUser = ${userJson};
     const rawMarkdown = ${JSON.stringify(rawMarkdown)};
     const docDirBase = ${JSON.stringify(docDirBase)};
+    const restoreScrollTop = ${restoreScrollTop};
 ${PREVIEW_JS}
   </script>
 </body>
@@ -725,6 +746,30 @@ const PREVIEW_JS = /* js */ `
     }
   }
   renderMarkdown();
+
+  // ── preserve scroll position across webview re-renders ──
+  // The extension host replaces the whole webview HTML after actions like
+  // adding a comment. Report our scroll position continuously (throttled)
+  // and restore it after the re-render completes.
+  function restoreScrollPosition() {
+    if (restoreScrollTop > 0) {
+      contentScroll.scrollTop = restoreScrollTop;
+    }
+  }
+  restoreScrollPosition();
+  window.addEventListener('load', function() {
+    // Re-apply once after late-loading assets (images, diagrams) finish,
+    // since they can change the content height after the first render.
+    restoreScrollPosition();
+  }, { once: true });
+
+  var scrollReportTimer;
+  contentScroll.addEventListener('scroll', function() {
+    clearTimeout(scrollReportTimer);
+    scrollReportTimer = setTimeout(function() {
+      vscode.postMessage({ command: 'scrollState', top: contentScroll.scrollTop });
+    }, 150);
+  }, { passive: true });
 
   // ── handle messages from extension host (e.g., scrollToFragment) ──
   window.addEventListener('message', function(event) {
